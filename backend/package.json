@@ -1,0 +1,22 @@
+{
+  "name": "channel-backend",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Backend d'exemple : montre comment les smart contracts sont appelés (spec §11).",
+  "scripts": {
+    "demo": "tsx demo.ts",
+    "bot": "tsx src/bot.ts"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.5.0",
+    "dotenv": "^16.4.5",
+    "ethers": "^6.13.4"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.11",
+    "telegraf": "^4.16.3",
+    "tsx": "^4.19.2",
+    "typescript": "^5.6.3"
+  }
+}

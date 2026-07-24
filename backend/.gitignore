@@ -1,0 +1,9 @@
+node_modules/
+
+# Secrets et données locales
+.env
+
+# Store SQLite — contient des CLÉS PRIVÉES en clair, ne jamais committer
+*.db
+*.db-shm
+*.db-wal
