@@ -6,12 +6,14 @@
   "description": "Backend d'exemple : montre comment les smart contracts sont appelés (spec §11).",
   "scripts": {
     "demo": "tsx demo.ts",
-    "bot": "tsx src/bot.ts"
+    "bot": "tsx src/bot.ts",
+    "userbot:login": "tsx src/userbotLogin.ts"
   },
   "dependencies": {
     "better-sqlite3": "^11.5.0",
     "dotenv": "^16.4.5",
-    "ethers": "^6.13.4"
+    "ethers": "^6.13.4",
+    "telegram": "^2.26.22"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.11",
