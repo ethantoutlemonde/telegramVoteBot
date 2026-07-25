@@ -7,3 +7,7 @@ node_modules/
 *.db
 *.db-shm
 *.db-wal
+
+# Store custody (CLÉS PRIVÉES) — ne jamais committer
+data.json
+test/.tmp-store.json

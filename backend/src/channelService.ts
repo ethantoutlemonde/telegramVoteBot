@@ -1,128 +1,143 @@
 /**
  * ChannelBackend — la couche appelée par le bot (1 méthode = 1 commande).
  *
- * AUJOURD'HUI : branchée sur MockChain (simulation en mémoire, aucun contrat déployé).
- * DEMAIN : remplacer les appels `this.chain.*` par des appels ethers vers les vrais
- *          contrats. Les signatures publiques ci-dessous ne changeront PAS -> le
- *          bot (bot.ts) n'aura rien à modifier.
+ * Elle ne dépend que de l'interface `Chain` : mock ou onchain selon CHAIN_MODE
+ * (voir chain.ts). Le bot (bot.ts) ne voit aucune différence entre les deux.
  *
- * Custody : chaque utilisateur Telegram a une adresse provisionnée côté serveur
- * (ici une simple adresse mock ; demain un vrai wallet financé en ETH).
+ * Custody : chaque user Telegram a un wallet (mock: adresse fake ; onchain: vrai
+ * wallet NON financé -> l'user le "feed" lui-même pour payer son gas).
  */
-import { MockChain } from "./mockChain.js";
-import { Address, Channel, NewProposal, Result, Status } from "./types.js";
+import { createChain } from "./chain.js";
+import { Store } from "./store.js";
+import { Address, Chain, Channel, NewProposal, Result, Status } from "./types.js";
 
 export class ChannelBackend {
-  private readonly chain = new MockChain();
-  private readonly addressByUser = new Map<string, Address>(); // userId -> adresse custody
-  private readonly usernameToUser = new Map<string, string>(); // @username -> userId
+  private readonly store = new Store(process.env.STORE_PATH || "data.json");
+  private readonly chain: Chain;
+  private readonly addressByUser = new Map<string, Address>(); // cache userId -> adresse custody
 
-  // --- annuaire username <-> userId (pour résoudre "/grant @bob") --------------
+  /** `chain` injectable pour les tests (MockChain). Par défaut : on-chain. */
+  constructor(chain?: Chain) {
+    this.chain = chain ?? createChain(this.store);
+  }
+
+  // --- annuaire username <-> userId (persisté) ---------------------------------
 
   recordUsername(username: string, userId: string) {
-    this.usernameToUser.set(username.replace(/^@/, "").toLowerCase(), userId);
+    this.store.setUsername(username.replace(/^@/, "").toLowerCase(), userId);
   }
   userIdByUsername(token: string): string | undefined {
-    return this.usernameToUser.get(token.replace(/^@/, "").toLowerCase());
+    return this.store.getUserIdByUsername(token.replace(/^@/, "").toLowerCase());
   }
 
-  // --- custody : une adresse par utilisateur -----------------------------------
+  // --- custody -----------------------------------------------------------------
 
   async walletFor(userId: string): Promise<Address> {
-    let a = this.addressByUser.get(userId);
+    let a = this.addressByUser.get(userId) ?? this.store.getUserAddress(userId);
     if (!a) {
-      a = this.chain.newAddress();
-      this.addressByUser.set(userId, a);
+      a = await this.chain.newAddress();
+      this.store.setUserAddress(userId, a);
     }
+    this.addressByUser.set(userId, a);
     return a;
   }
   addressFor(userId: string): Address {
-    const a = this.addressByUser.get(userId);
+    const a = this.addressByUser.get(userId) ?? this.store.getUserAddress(userId);
     if (!a) throw new Error(`utilisateur inconnu: ${userId} (fais /start)`);
     return a;
+  }
+  /** Solde ETH (gas) du wallet custody — pour afficher "feed ton wallet". */
+  async gasBalance(userId: string): Promise<bigint> {
+    return this.chain.gasBalance(this.addressFor(userId));
   }
 
   // --- commandes ---------------------------------------------------------------
 
-  /** /create — l'appelant devient l'owner du channel. */
   async createChannel(userId: string, name: string, symbol: string, supply: bigint, chatId: bigint): Promise<Channel> {
     const me = await this.walletFor(userId);
     return this.chain.createChannel(me, name, symbol, supply, chatId);
   }
 
-  /** /grant @user — l'owner transfère `amount` siège(s). */
   async grant(userId: string, chatId: bigint, toUserId: string, amount: bigint) {
     const me = await this.walletFor(userId);
     await this.walletFor(toUserId);
-    this.chain.transfer(chatId, me, this.addressFor(toUserId), amount);
+    await this.chain.transfer(chatId, me, this.addressFor(toUserId), amount);
+    // l'owner avance le gas au nouveau membre (depuis SON wallet)
+    await this.chain.sponsorGas(me, this.addressFor(toUserId));
   }
 
-  /** /init — le verifier minte la carte (captcha simulé). */
   async init(userId: string, chatId: bigint) {
     await this.walletFor(userId);
-    this.chain.mintCard(chatId, this.addressFor(userId));
+    await this.chain.mintCard(chatId, this.addressFor(userId));
   }
 
-  /** /status — état du membre. */
   async status(userId: string, chatId: bigint): Promise<Status> {
     await this.walletFor(userId);
     return this.chain.status(chatId, this.addressFor(userId));
   }
 
-  /** /delegate @user — délègue sa voix (définitif). */
   async delegate(userId: string, chatId: bigint, toUserId: string) {
     const me = await this.walletFor(userId);
     await this.walletFor(toUserId);
-    this.chain.delegate(chatId, me, this.addressFor(toUserId));
+    await this.chain.delegate(chatId, me, this.addressFor(toUserId));
   }
 
-  /** /propose — ouvre un scrutin multi-options (owner). */
   async propose(userId: string, chatId: bigint, text: string, options: string[], durationSeconds: number): Promise<NewProposal> {
     const me = await this.walletFor(userId);
     return this.chain.createProposal(chatId, me, text, options, durationSeconds);
   }
 
-  /** Libellés des options (pour construire les boutons). */
   async getOptions(chatId: bigint, id: bigint): Promise<string[]> {
     return this.chain.getOptions(chatId, id);
   }
 
-  /** vote (bouton ou /vote) — `option` = index. */
-  async vote(userId: string, chatId: bigint, id: bigint, option: number) {
-    const me = await this.walletFor(userId);
-    this.chain.vote(chatId, me, id, option);
+  async lastProposalId(chatId: bigint): Promise<bigint> {
+    return this.chain.lastProposalId(chatId);
   }
 
-  /** /result — dépouillement + option en tête. */
+  async vote(userId: string, chatId: bigint, id: bigint, option: number) {
+    const me = await this.walletFor(userId);
+    await this.chain.vote(chatId, me, id, option);
+  }
+
   async result(chatId: bigint, id: bigint): Promise<Result> {
     return this.chain.result(chatId, id);
   }
 
-  /** /close — clôture (permissionless). */
   async close(userId: string, chatId: bigint) {
-    await this.walletFor(userId);
-    this.chain.close(chatId);
+    const me = await this.walletFor(userId);
+    await this.chain.close(chatId, me);
   }
 
-  /** /quit — rend tous ses sièges à l'owner. */
+  /** Auto-close à l'échéance (wallet maison). true si ça a vraiment clôturé. */
+  async autoClose(chatId: bigint): Promise<boolean> {
+    return this.chain.autoClose(chatId);
+  }
+
   async quit(userId: string, chatId: bigint) {
     const me = await this.walletFor(userId);
-    const channel = this.chain.byChatId(chatId);
-    const balance = this.chain.balanceOf(chatId, me);
-    this.chain.transfer(chatId, me, channel.owner, balance);
+    const channel = await this.chain.byChatId(chatId);
+    const balance = await this.chain.balanceOf(chatId, me);
+    await this.chain.transfer(chatId, me, channel.owner, balance);
   }
 
-  /** Ce chat a-t-il déjà un channel de vote ? (distingue mode factory / mode vote) */
-  hasChannel(chatId: bigint): boolean {
+  /** /send — transfère `amount` sièges du caller vers une adresse libre (user ou 0x…). */
+  async sendSeats(userId: string, chatId: bigint, toAddress: Address, amount: bigint) {
+    const me = await this.walletFor(userId);
+    await this.chain.transfer(chatId, me, toAddress, amount);
+  }
+
+  /** Ce chat a-t-il déjà un channel de vote ? (mode factory vs mode vote) */
+  async hasChannel(chatId: bigint): Promise<boolean> {
     return this.chain.hasChannel(chatId);
   }
 
-  knownChannels() {
+  async knownChannels() {
     return this.chain.knownChannels();
   }
 
-  // --- helper de DEV : avancer l'horloge simulée (pour tester /close) ----------
+  /** DEV/mock uniquement : avance l'horloge simulée (no-op en onchain). */
   advanceTime(seconds: number) {
-    this.chain.advanceTime(seconds);
+    this.chain.advanceTime?.(seconds);
   }
 }

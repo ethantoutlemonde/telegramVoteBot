@@ -5,8 +5,8 @@
   "type": "module",
   "description": "Backend d'exemple : montre comment les smart contracts sont appelés (spec §11).",
   "scripts": {
-    "demo": "tsx demo.ts",
     "bot": "tsx src/bot.ts",
+    "test": "tsx --test test/*.test.ts",
     "userbot:login": "tsx src/userbotLogin.ts"
   },
   "dependencies": {

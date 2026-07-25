@@ -16,6 +16,7 @@ export type CreatedGroup = { chatId: bigint; inviteLink: string; title: string }
 
 export class Userbot {
   private readonly client: TelegramClient;
+  private readonly groups = new Map<string, any>(); // chatId -> entité channel (pour deleteGroup)
 
   constructor(apiId: number, apiHash: string, session: string) {
     this.client = new TelegramClient(new StringSession(session), apiId, apiHash, { connectionRetries: 5 });
@@ -68,7 +69,20 @@ export class Userbot {
     // 3. lien d'invitation joignable
     const inv: any = await this.client.invoke(new Api.messages.ExportChatInvite({ peer: channel }));
 
+    this.groups.set(chatId.toString(), channel);
     return { chatId, inviteLink: inv.link, title };
+  }
+
+  /** Supprime un groupe créé (rollback si le déploiement on-chain échoue). */
+  async deleteGroup(chatId: bigint): Promise<void> {
+    const channel = this.groups.get(chatId.toString());
+    if (!channel) return;
+    try {
+      await this.client.invoke(new Api.channels.DeleteChannel({ channel }));
+    } catch {
+      /* best-effort : si la suppression échoue, on n'aggrave pas */
+    }
+    this.groups.delete(chatId.toString());
   }
 }
 
