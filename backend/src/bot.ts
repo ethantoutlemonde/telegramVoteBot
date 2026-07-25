@@ -9,6 +9,7 @@
  */
 import "dotenv/config";
 import { Telegraf, Context, Markup } from "telegraf";
+import { formatEther, parseEther } from "ethers";
 import { ChannelBackend } from "./channelService.js";
 import { createUserbot } from "./userbot.js";
 import { ChainError } from "./types.js";
@@ -45,9 +46,17 @@ const ERRORS: Record<string, string> = {
   ChainForbidden: "Impossible de déléguer à quelqu'un qui a déjà délégué.",
   AlreadyVotedThisBallot: "Tu as déjà voté sur ce scrutin : délégation impossible.",
   TokenPaused: "Transferts gelés pendant un scrutin.",
+  EnforcedPause: "Transferts gelés pendant un scrutin.",
   InsufficientBalance: "Pas assez de sièges.",
+  ERC20InsufficientBalance: "Pas assez de sièges.",
   NoAccessToken: "Il faut un siège avant de recevoir une carte.",
+  NoAccessTokenFoundOnTheHolder: "Il faut un siège avant de recevoir une carte.",
   HolderAlreadyHasIdentityNFT: "Tu as déjà une carte.",
+  UnhautorizedToMintTheNFT: "Mint réservé au backend.",
+  Soulbound: "Carte incessible (soulbound).",
+  UnknownWallet: "Wallet introuvable — fais /start.",
+  TxFailed: "Transaction échouée on-chain.",
+  // NB: "FeedWallet" n'est PAS mappé ici : on laisse passer son message (qui contient l'adresse).
 };
 const explain = (e: unknown) => (e instanceof ChainError && ERRORS[e.code]) || (e as Error).message;
 
@@ -72,7 +81,7 @@ bot.use(async (ctx, next) => {
 
 // Commandes réservées aux GROUPES (channel de vote). En privé, on redirige.
 // NB: "create" n'est PAS ici — en mode userbot il se fait en DM (il crée le groupe).
-const GROUP_ONLY = new Set(["grant", "init", "status", "delegate", "propose", "vote", "result", "close", "quit", "warp"]);
+const GROUP_ONLY = new Set(["grant", "init", "status", "delegate", "propose", "vote", "result", "close", "quit", "send"]);
 bot.use(async (ctx, next) => {
   const text = (ctx.message as any)?.text;
   if (ctx.chat?.type === "private" && typeof text === "string" && text.startsWith("/")) {
@@ -105,7 +114,7 @@ bot.on("my_chat_member", async (ctx) => {
   if (!joined) return;
 
   const cid = BigInt(chat.id);
-  if (backend.hasChannel(cid)) return; // déjà rattaché
+  if (await backend.hasChannel(cid)) return; // déjà rattaché
 
   const adder = upd.from;
   if (adder.username) backend.recordUsername(adder.username, String(adder.id));
@@ -129,10 +138,23 @@ bot.on("my_chat_member", async (ctx) => {
 function voteKeyboard(id: bigint, options: string[]) {
   return Markup.inlineKeyboard(options.map((label, i) => [Markup.button.callback(label, `vote:${id}:${i}`)]));
 }
-function tallyText(text: string, options: string[], tally: bigint[]) {
+/** Formate une durée en secondes -> "2j 3h", "5m 30s"… */
+function fmtDuration(sec: number): string {
+  if (sec <= 0) return "0s";
+  const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  const parts = [d && `${d}j`, h && `${h}h`, m && `${m}m`, !d && !h && s && `${s}s`].filter(Boolean);
+  return parts.slice(0, 2).join(" ") || "0s";
+}
+
+function tallyText(id: bigint, text: string, options: string[], tally: bigint[], deadline?: bigint) {
   const total = tally.reduce((a, b) => a + b, 0n);
   const lines = options.map((o, i) => `• ${o} — ${tally[i]} voix`).join("\n");
-  return `📊 ${text}\n\n${lines}\n\nTotal : ${total} voix`;
+  let timeLine = "";
+  if (deadline !== undefined) {
+    const remaining = Number(deadline) - Math.floor(Date.now() / 1000);
+    timeLine = remaining > 0 ? `⏳ Clôture dans ${fmtDuration(remaining)}\n` : `🏁 Clôturé\n`;
+  }
+  return `📊 Proposition #${id} — ${text}\n\n${lines}\n\nTotal : ${total} voix\n${timeLine}(résultat : /result ${id})`;
 }
 
 // --- commandes ---------------------------------------------------------------
@@ -166,9 +188,10 @@ const HELP_CHANNEL = `🗳️ *Channel de vote* — commandes disponibles
 
 *Membre*
 /init — émets ma carte d'identité (nécessite 1 siège)
-/grant @user — donne 1 siège à @user _(owner)_
+/grant @user — donne 1 siège + gas à @user _(owner)_
+/send <@user|0x…> <n> — transférer mes sièges à qui je veux
 /status — mon état (carte, sièges, poids, délégations)
-/quit — rendre mes sièges
+/quit — rendre tous mes sièges à l'owner
 
 *Vote*
 /propose <durée> <question> [; opt1 ; opt2 …] — ouvre un scrutin _(owner)_
@@ -176,58 +199,257 @@ const HELP_CHANNEL = `🗳️ *Channel de vote* — commandes disponibles
    _(sans options → Pour / Contre. Durées : 30m, 12h, 3d…)_
 /vote <id> <option> — voter au clavier _(ou clique les boutons)_
 /result <id> — voir le dépouillement
-/close — clôturer le scrutin _(après l'échéance, tout le monde)_
+_(le scrutin se clôture ✨ automatiquement à l'échéance)_
 
 *Délégation*
 /delegate @user — délègue ma voix à @user _(définitif)_
 
 *Debug*
-/warp <s> — avance l'horloge simulée (mock, pour tester /close)`;
+/id — id du chat courant`;
 
 bot.command("help", async (ctx) => {
   let help: string;
   if (ctx.chat?.type === "private") help = HELP_FACTORY;
-  else if (backend.hasChannel(chatId(ctx))) help = HELP_CHANNEL;
+  else if (await backend.hasChannel(chatId(ctx))) help = HELP_CHANNEL;
   else help = HELP_SETUP;
   await ctx.reply(help, { parse_mode: "Markdown" });
 });
 
 bot.command("start", async (ctx) => {
   const addr = await backend.walletFor(userId(ctx));
-  await ctx.reply(`Bienvenue. Ton adresse : ${addr}\n\nTape /help pour voir toutes les commandes.`);
+  const bal = await backend.gasBalance(userId(ctx));
+  const balStr = bal === 0n ? "vide" : `${formatEther(bal)} ETH`;
+  const inGroup = ctx.chat?.type !== "private";
+  const guidance = inGroup
+    ? `• Pour *voter* : demande à l'owner de te \`/grant\` (siège + gas).`
+    : `• Pour *créer un channel* : finance cette adresse (~0.03 ETH), puis \`/create\`.`;
+  await ctx.reply(
+    `Bienvenue 👋\n\nTon adresse : \`${addr}\`\nSolde : ${balStr}\n\n${guidance}\n\nTape /help pour les commandes.`,
+    { parse_mode: "Markdown" }
+  );
 });
 
-// /create <nom> <symbole> <supply>
-//   - avec userbot : en DM, crée un NOUVEAU groupe + le channel, renvoie le lien.
-//   - sans userbot : dans un groupe, transforme CE groupe en channel (fallback).
-bot.command("create", async (ctx) => {
-  const [name, symbol, supply] = (ctx.message as any).text.split(" ").slice(1);
-  if (!name || !symbol || !supply) return ctx.reply("Usage : /create <nom> <symbole> <supply>");
+// ============================================================================
+// Wizard générique : toute commande à params peut être remplie EN CONVERSATION
+// (le bot demande chaque paramètre) OU en une ligne (args directs).
+// ============================================================================
+const ckey = (ctx: Context) => `${ctx.chat!.id}:${ctx.from!.id}`;
+
+/** Crée réellement le channel (fin du flow "create"). */
+async function doCreate(ctx: Context, name: string, symbol: string, supplyStr: string) {
+  let supply: bigint;
+  try {
+    supply = BigInt(supplyStr);
+  } catch {
+    return ctx.reply(`Supply invalide : "${supplyStr}" (mets un nombre, ex: 100).`);
+  }
 
   // Mode userbot : le userbot fabrique le groupe, puis on rattache le channel.
   if (userbot) {
     if (!BOT_USERNAME) return ctx.reply("⚙️ Configure BOT_USERNAME dans .env (voir USERBOT.md).");
+    const owner = await backend.walletFor(userId(ctx));
+    const bal = await backend.gasBalance(userId(ctx));
+    if (bal < parseEther("0.02")) {
+      return ctx.reply(
+        `⛽ Finance d'abord ton wallet (~0.03 ETH) pour créer un channel :\n\`${owner}\`\nSolde actuel : ${formatEther(bal)} ETH`,
+        { parse_mode: "Markdown" }
+      );
+    }
     await ctx.reply(`🛠️ Création du groupe « ${name} »…`);
-    const g = await userbot.createVoteGroup(name, BOT_USERNAME);
-    await backend.createChannel(userId(ctx), name, symbol, BigInt(supply), g.chatId);
-    return ctx.reply(`✅ Channel « ${name} » créé (supply ${supply}). Tu en es l'owner.\n\nRejoins le groupe : ${g.inviteLink}`);
+    const g = await userbot!.createVoteGroup(name, BOT_USERNAME);
+    try {
+      await backend.createChannel(userId(ctx), name, symbol, supply, g.chatId);
+    } catch (e) {
+      await userbot!.deleteGroup(g.chatId); // rollback : pas de groupe orphelin
+      throw e;
+    }
+    return ctx.reply(`✅ Channel « ${name} » créé (supply ${supplyStr}). Tu en es l'owner.\n\nRejoins le groupe : ${g.inviteLink}`);
   }
 
   // Mode sans userbot : /create doit se faire DANS le groupe cible.
   if (ctx.chat?.type === "private") {
-    return ctx.reply("👉 Sans userbot, crée un groupe et ajoute-moi : le channel se crée tout seul.\n(ou configure le userbot — voir USERBOT.md)");
+    return ctx.reply("👉 Sans userbot, crée un groupe et ajoute-moi : le channel se crée tout seul.");
   }
-  await backend.createChannel(userId(ctx), name, symbol, BigInt(supply), chatId(ctx));
-  await ctx.reply(`Channel créé (supply ${supply}). Tu en es l'owner.`);
+  await backend.createChannel(userId(ctx), name, symbol, supply, chatId(ctx));
+  await ctx.reply(`Channel créé (supply ${supplyStr}). Tu en es l'owner.`);
+}
+
+/** Planifie l'auto-clôture d'un scrutin à son échéance + poste le résultat dans le groupe. */
+function scheduleAutoClose(chatIdNum: number, cid: bigint, id: bigint, deadline: bigint) {
+  const firstDelay = (Number(deadline) - Math.floor(Date.now() / 1000)) * 1000 + 4000; // +4s de marge
+  if (firstDelay > 2_000_000_000) return; // hors bornes setTimeout
+  let tries = 0;
+  const attempt = async () => {
+    let closed = false;
+    try {
+      closed = await backend.autoClose(cid);
+    } catch {
+      return; // erreur réelle -> on arrête (le /close manuel reste possible)
+    }
+    if (closed) {
+      try {
+        const r = await backend.result(cid, id);
+        await bot.telegram.sendMessage(
+          chatIdNum,
+          `🏁 Scrutin #${id} clôturé automatiquement.\n${tallyText(id, r.text, r.options, r.tally, r.deadline)}\n\nGagnant : ${r.options[r.winner]} (${r.winnerVotes})`
+        );
+      } catch {
+        /* résultat non posté, mais le scrutin est bien clôturé */
+      }
+      return;
+    }
+    // pas encore clôturable (temps chaîne en retard) -> on réessaie
+    if (tries++ < 6) setTimeout(attempt, 12_000);
+  };
+  setTimeout(attempt, Math.max(firstDelay, 0));
+}
+
+/** Rafraîchit le message de vote pour faire décompter le temps restant (jusqu'à l'échéance). */
+function scheduleCountdown(chatIdNum: number, messageId: number, cid: bigint, id: bigint, deadline: bigint) {
+  const nextDelay = () => Math.min(300_000, Math.max(15_000, ((Number(deadline) - Math.floor(Date.now() / 1000)) * 1000) / 10));
+  const tick = async () => {
+    if (Number(deadline) - Math.floor(Date.now() / 1000) <= 0) return; // fini : l'auto-close poste le résultat
+    try {
+      const r = await backend.result(cid, id);
+      if (r.closed) return;
+      await bot.telegram.editMessageText(chatIdNum, messageId, undefined, tallyText(id, r.text, r.options, r.tally, r.deadline), voteKeyboard(id, r.options));
+    } catch {
+      /* message inchangé / supprimé / rate-limit -> on ignore */
+    }
+    setTimeout(tick, nextDelay());
+  };
+  setTimeout(tick, nextDelay());
+}
+
+/** Résout un id de proposition : "last"/"lst"/vide -> scrutin en cours, sinon le numéro. */
+async function pid(ctx: Context, s?: string): Promise<bigint> {
+  if (!s || /^(last|lst|l)$/i.test(s.trim())) return backend.lastProposalId(chatId(ctx));
+  return BigInt(s.trim());
+}
+
+type Flow = { steps: { key: string; prompt: string }[]; run: (ctx: Context, d: Record<string, string>) => Promise<unknown> };
+
+// 1 flow = les questions à poser + l'action finale. Réutilisé par la commande
+// (args directs) ET par le wizard (réponses successives).
+const flows: Record<string, Flow> = {
+  create: {
+    steps: [
+      { key: "name", prompt: "🆕 *Nouveau channel* — Nom ? (ex: Seat)" },
+      { key: "symbol", prompt: "Symbole ? (ex: SEAT)" },
+      { key: "supply", prompt: "Combien de sièges (supply) ? (ex: 100)" },
+    ],
+    run: (ctx, d) => doCreate(ctx, d.name, d.symbol, d.supply),
+  },
+  grant: {
+    steps: [{ key: "target", prompt: "À qui donner 1 siège + gas ? (@user)" }],
+    run: async (ctx, d) => {
+      const targetId = resolveTargetUserId(ctx, d.target);
+      await backend.walletFor(targetId);
+      await backend.grant(userId(ctx), chatId(ctx), targetId, 1n);
+      await ctx.reply(`1 siège + gas attribués à ${d.target}. Il peut faire /init puis voter.`);
+    },
+  },
+  send: {
+    steps: [
+      { key: "target", prompt: "Vers qui ? (@user ou 0xadresse)" },
+      { key: "amount", prompt: "Combien de sièges ?" },
+    ],
+    run: async (ctx, d) => {
+      const toAddr =
+        d.target.startsWith("0x") && d.target.length === 42
+          ? d.target
+          : await backend.walletFor(resolveTargetUserId(ctx, d.target));
+      await backend.sendSeats(userId(ctx), chatId(ctx), toAddr, BigInt(d.amount));
+      await ctx.reply(`✅ ${d.amount} siège(s) envoyé(s) à ${d.target}.`);
+    },
+  },
+  delegate: {
+    steps: [{ key: "target", prompt: "Déléguer ta voix à qui ? (@user)" }],
+    run: async (ctx, d) => {
+      const targetId = resolveTargetUserId(ctx, d.target);
+      await backend.walletFor(targetId);
+      await backend.delegate(userId(ctx), chatId(ctx), targetId);
+      await ctx.reply(`Voix déléguée à ${d.target}.`);
+    },
+  },
+  propose: {
+    steps: [
+      { key: "duration", prompt: "⏱️ Durée du vote ? (ex: 1m, 1h, 3d)" },
+      { key: "question", prompt: "❓ Quelle est la question ?" },
+      { key: "options", prompt: "Options séparées par `;` — ou tape `-` pour Pour/Contre" },
+    ],
+    run: async (ctx, d) => {
+      const duration = parseDuration(d.duration);
+      const parts = d.options.split(";").map((s) => s.trim()).filter(Boolean);
+      const options = d.options.trim() === "-" || parts.length < 2 ? ["Pour", "Contre"] : parts;
+      const { id, deadline } = await backend.propose(userId(ctx), chatId(ctx), d.question, options, duration);
+      const sent = await ctx.reply(tallyText(id, d.question, options, options.map(() => 0n), deadline), voteKeyboard(id, options));
+      scheduleAutoClose(ctx.chat!.id, chatId(ctx), id, deadline); // clôture auto à l'échéance
+      scheduleCountdown(ctx.chat!.id, sent.message_id, chatId(ctx), id, deadline); // décompte live
+    },
+  },
+  vote: {
+    steps: [
+      { key: "id", prompt: "Numéro de la proposition ? (ou `last`)" },
+      { key: "option", prompt: "Numéro de l'option ? (0 = la 1ère)" },
+    ],
+    run: async (ctx, d) => {
+      const id = await pid(ctx, d.id);
+      await backend.vote(userId(ctx), chatId(ctx), id, Number(d.option));
+      await ctx.reply(`Vote enregistré sur #${id}.`);
+    },
+  },
+  result: {
+    steps: [{ key: "id", prompt: "Numéro de la proposition ? (ou `last` pour le scrutin en cours)" }],
+    run: async (ctx, d) => {
+      const id = await pid(ctx, d.id);
+      const r = await backend.result(chatId(ctx), id);
+      const head = r.closed ? "🏁 Résultat final" : "⏳ Résultat provisoire";
+      await ctx.reply(`${head}\n${tallyText(id, r.text, r.options, r.tally, r.deadline)}\n\nEn tête : ${r.options[r.winner]} (${r.winnerVotes})`);
+    },
+  },
+};
+
+const pending = new Map<string, { flow: string; step: number; data: Record<string, string> }>();
+
+/** Fabrique un handler : args directs si fournis, sinon lance le wizard. */
+function cmd(name: string) {
+  return async (ctx: Context) => {
+    const flow = flows[name];
+    const args = (ctx.message as any).text.split(" ").slice(1).filter(Boolean);
+    if (args.length >= flow.steps.length) {
+      const d: Record<string, string> = {};
+      // le dernier paramètre absorbe le reste (questions/options avec espaces)
+      flow.steps.forEach((s, i) => (d[s.key] = i === flow.steps.length - 1 ? args.slice(i).join(" ") : args[i]));
+      return flow.run(ctx, d);
+    }
+    pending.set(ckey(ctx), { flow: name, step: 0, data: {} });
+    return ctx.reply(`${flow.steps[0].prompt}\n\n_/cancel pour annuler_`, { parse_mode: "Markdown" });
+  };
+}
+
+// Réponses successives du wizard (texte hors commande).
+bot.on("text", async (ctx, next) => {
+  const p = pending.get(ckey(ctx));
+  const text = (ctx.message as any).text as string;
+  if (!p || text.startsWith("/")) return next();
+  const flow = flows[p.flow];
+  p.data[flow.steps[p.step].key] = text.trim();
+  p.step++;
+  if (p.step < flow.steps.length) return ctx.reply(flow.steps[p.step].prompt, { parse_mode: "Markdown" });
+  pending.delete(ckey(ctx));
+  return flow.run(ctx, p.data);
 });
 
-// /grant @user
-bot.command("grant", async (ctx) => {
-  const token = (ctx.message as any).text.split(" ")[1];
-  const targetId = resolveTargetUserId(ctx, token);
-  await backend.walletFor(targetId);
-  await backend.grant(userId(ctx), chatId(ctx), targetId, 1n);
-  await ctx.reply(`1 siège attribué à ${token}.`);
+bot.command("create", cmd("create"));
+bot.command("grant", cmd("grant"));
+bot.command("send", cmd("send"));
+bot.command("delegate", cmd("delegate"));
+bot.command("propose", cmd("propose"));
+bot.command("vote", cmd("vote"));
+bot.command("result", cmd("result"));
+bot.command("cancel", async (ctx) => {
+  if (pending.delete(ckey(ctx))) await ctx.reply("Annulé.");
 });
 
 // /init
@@ -245,56 +467,18 @@ bot.command("status", async (ctx) => {
   );
 });
 
-// /delegate @user
-bot.command("delegate", async (ctx) => {
-  const token = (ctx.message as any).text.split(" ")[1];
-  const targetId = resolveTargetUserId(ctx, token);
-  await backend.walletFor(targetId);
-  await backend.delegate(userId(ctx), chatId(ctx), targetId);
-  await ctx.reply(`Voix déléguée à ${token}.`);
-});
-
-// /propose <durée> <question> [; opt1 ; opt2 ...]   (défaut : Pour / Contre)
-bot.command("propose", async (ctx) => {
-  const raw = (ctx.message as any).text.split(" ").slice(1);
-  const duration = parseDuration(raw[0]);
-  const rest = raw.slice(1).join(" ");
-  const parts = rest.split(";").map((s: string) => s.trim()).filter(Boolean);
-  const text = parts[0];
-  if (!text) return ctx.reply('Usage : /propose <durée> <question> [; opt1 ; opt2]\nex : /propose 3d Couleur ? ; Rouge ; Bleu');
-  const options = parts.length >= 3 ? parts.slice(1) : ["Pour", "Contre"];
-
-  const { id } = await backend.propose(userId(ctx), chatId(ctx), text, options, duration);
-  await ctx.reply(tallyText(text, options, options.map(() => 0n)), voteKeyboard(id, options));
-});
-
 // clic sur un bouton de vote : callback_data = "vote:<id>:<option>"
 bot.action(/^vote:(\d+):(\d+)$/, async (ctx) => {
   const id = BigInt(ctx.match[1]);
   const option = Number(ctx.match[2]);
+  await ctx.answerCbQuery("⏳ Vote en cours…").catch(() => {}); // répond TOUT DE SUITE (< 15s)
   try {
     await backend.vote(userId(ctx), chatId(ctx), id, option);
-    await ctx.answerCbQuery("Vote enregistré ✅");
     const r = await backend.result(chatId(ctx), id);
-    await ctx.editMessageText(tallyText(r.text, r.options, r.tally), voteKeyboard(id, r.options));
+    await ctx.editMessageText(tallyText(id, r.text, r.options, r.tally, r.deadline), voteKeyboard(id, r.options));
   } catch (e) {
-    await ctx.answerCbQuery(explain(e), { show_alert: true });
+    await ctx.reply(`⚠️ ${explain(e)}`); // callback déjà répondu -> message séparé
   }
-});
-
-// /vote <id> <option>  (fallback texte si tu ne veux pas les boutons)
-bot.command("vote", async (ctx) => {
-  const [id, option] = (ctx.message as any).text.split(" ").slice(1);
-  await backend.vote(userId(ctx), chatId(ctx), BigInt(id), Number(option));
-  await ctx.reply(`Vote enregistré sur #${id}.`);
-});
-
-// /result <id>
-bot.command("result", async (ctx) => {
-  const id = BigInt((ctx.message as any).text.split(" ")[1] ?? "0");
-  const r = await backend.result(chatId(ctx), id);
-  const head = r.closed ? "🏁 Résultat final" : "⏳ Résultat provisoire";
-  await ctx.reply(`${head}\n${tallyText(r.text, r.options, r.tally)}\n\nEn tête : ${r.options[r.winner]} (${r.winnerVotes})`);
 });
 
 // /close
@@ -303,23 +487,26 @@ bot.command("close", async (ctx) => {
   await ctx.reply("Scrutin clôturé, transferts dégelés.");
 });
 
-// /quit
+// /quit — rend tous ses sièges à l'owner (révocation)
 bot.command("quit", async (ctx) => {
   await backend.quit(userId(ctx), chatId(ctx));
-  await ctx.reply("Tu as rendu tes sièges.");
+  await ctx.reply("Tu as rendu tes sièges à l'owner.");
 });
 
 // /channels (debug)
 bot.command("channels", async (ctx) => {
-  const list = backend.knownChannels();
+  const list = await backend.knownChannels();
   await ctx.reply(list.length ? list.map((c) => `${c.chatId} → ${c.governance}`).join("\n") : "aucun channel connu");
 });
 
-// /warp <secondes> — DEV uniquement : avance l'horloge simulée (tester /close).
-bot.command("warp", async (ctx) => {
-  const s = Number((ctx.message as any).text.split(" ")[1] ?? "0");
-  backend.advanceTime(s);
-  await ctx.reply(`⏩ +${s}s (horloge simulée).`);
+// /id — id du chat courant (debug) : utile pour savoir dans quel channel on est
+bot.command("id", async (ctx) => {
+  const cid = chatId(ctx);
+  const has = await backend.hasChannel(cid);
+  await ctx.reply(
+    `chatId : \`${cid}\`\ntype : ${ctx.chat?.type}\nchannel de vote : ${has ? "oui ✅" : "non ❌"}`,
+    { parse_mode: "Markdown" }
+  );
 });
 
 const MAX_DURATION = 7 * 24 * 3600;
@@ -349,7 +536,6 @@ const GROUP_MENU = [
   { command: "propose", description: "Ouvrir un scrutin (owner)" },
   { command: "vote", description: "Voter sur une proposition" },
   { command: "result", description: "Voir le dépouillement" },
-  { command: "close", description: "Clôturer le scrutin" },
   { command: "delegate", description: "Déléguer ma voix à @user" },
   { command: "grant", description: "Donner 1 siège à @user (owner)" },
   { command: "init", description: "Émettre ma carte d'identité" },

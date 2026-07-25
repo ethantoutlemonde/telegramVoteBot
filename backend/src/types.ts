@@ -45,6 +45,7 @@ export type Result = {
   winner: number; // index de l'option en tête (première en cas d'égalité)
   winnerVotes: bigint;
   closed: boolean;
+  deadline: bigint; // timestamp unix de clôture
 };
 
 /**
@@ -56,4 +57,43 @@ export class ChainError extends Error {
     super(message ?? code);
     this.name = "ChainError";
   }
+}
+
+/**
+ * Interface commune aux deux implémentations : MockChain (mémoire) et OnchainChain
+ * (ethers). Tout est async pour que les deux soient interchangeables. Le service
+ * (channelService) ne dépend que de cette interface -> bot.ts ne change jamais.
+ */
+export interface Chain {
+  /** Provisionne un wallet custody (mock: adresse fake ; onchain: vrai wallet, NON financé). */
+  newAddress(): Promise<Address>;
+  /** Solde ETH (gas) du wallet custody — pour l'UX "feed ton wallet". */
+  gasBalance(addr: Address): Promise<bigint>;
+
+  createChannel(owner: Address, name: string, symbol: string, supply: bigint, chatId: bigint): Promise<Channel>;
+  byChatId(chatId: bigint): Promise<Channel>;
+  hasChannel(chatId: bigint): Promise<boolean>;
+  knownChannels(): Promise<{ chatId: string; governance: Address }[]>;
+
+  balanceOf(chatId: bigint, addr: Address): Promise<bigint>; // sièges
+  transfer(chatId: bigint, from: Address, to: Address, amount: bigint): Promise<void>;
+  /** L'owner avance du gas (ETH) à un membre, depuis SON wallet. No-op en mock / si montant 0. */
+  sponsorGas(from: Address, to: Address): Promise<void>;
+  mintCard(chatId: bigint, to: Address): Promise<bigint>;
+
+  status(chatId: bigint, addr: Address): Promise<Status>;
+  delegate(chatId: bigint, from: Address, to: Address): Promise<void>;
+
+  createProposal(chatId: bigint, caller: Address, text: string, options: string[], durationSeconds: number): Promise<NewProposal>;
+  getOptions(chatId: bigint, id: bigint): Promise<string[]>;
+  /** Id du scrutin en cours, sinon la dernière proposition créée. Throw si aucune. */
+  lastProposalId(chatId: bigint): Promise<bigint>;
+  vote(chatId: bigint, caller: Address, id: bigint, option: number): Promise<void>;
+  close(chatId: bigint, caller: Address): Promise<void>;
+  /** Clôture via un wallet "maison". Renvoie true si ça a VRAIMENT clôturé, false sinon. */
+  autoClose(chatId: bigint): Promise<boolean>;
+  result(chatId: bigint, id: bigint): Promise<Result>;
+
+  /** Dev/mock uniquement : avance l'horloge simulée. Absent en onchain. */
+  advanceTime?(seconds: number): void;
 }

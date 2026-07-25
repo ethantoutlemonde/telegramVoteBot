@@ -2,17 +2,13 @@
  * MockChain — simulation EN MÉMOIRE des smart contracts (aucun réseau, aucun ethers).
  *
  * Reproduit fidèlement les règles de Governance / AccessToken / IdentityNFT /
- * ChannelFactory pour pouvoir développer le bot AVANT tout déploiement :
- *   - sièges (ERC-20 indivisible) transférables, gelés pendant un scrutin,
- *   - carte soulbound unique par adresse (mint réservé au verifier),
- *   - propositions à choix multiples, un scrutin ouvert à la fois,
- *   - délégation (cas A/B), pas de révocation (définitive),
- *   - anti double-vote indexé sur la carte.
+ * ChannelFactory pour développer le bot sans contrat déployé. Implémente `Chain`
+ * (méthodes async) pour être interchangeable avec OnchainChain.
  *
- * Les erreurs portent le même `code` que les custom errors Solidity.
  * Le temps est simulé : `advanceTime()` permet de tester `close()` sans attendre.
+ * Le gas n'est pas modélisé : `gasBalance()` renvoie une valeur "infinie".
  */
-import { Address, Channel, ChainError, MAX_DURATION, MIN_OPTIONS, Result, Status, ZERO } from "./types.js";
+import { Address, Chain, Channel, ChainError, MAX_DURATION, MIN_OPTIONS, NewProposal, Result, Status, ZERO } from "../src/types.js";
 
 type Proposal = {
   text: string;
@@ -26,10 +22,10 @@ type Proposal = {
 type Gov = {
   proposals: Proposal[];
   openProposal: bigint; // 0 = aucun, sinon id + 1
-  delegation: Map<Address, Address>; // délégant -> délégué
-  received: Map<Address, bigint>; // délégué -> nb délégations reçues
-  hasVoted: Map<string, boolean>; // `${propId}:${cardId}` -> a voté
-  voteChoice: Map<string, number>; // `${propId}:${cardId}` -> option choisie
+  delegation: Map<Address, Address>;
+  received: Map<Address, bigint>;
+  hasVoted: Map<string, boolean>;
+  voteChoice: Map<string, number>;
 };
 
 type ChannelState = {
@@ -40,125 +36,116 @@ type ChannelState = {
   governance: Address;
   seats: Map<Address, bigint>;
   paused: boolean;
-  cardOf: Map<Address, bigint>; // adresse -> id de carte (absence = pas de carte)
+  cardOf: Map<Address, bigint>;
   nextCardId: bigint;
   gov: Gov;
 };
 
-export class MockChain {
+export class MockChain implements Chain {
   private byChat = new Map<string, ChannelState>();
   private nextAddr = 1;
   private timeOffset = 0n;
 
   // --- horloge simulée ---------------------------------------------------------
-  now(): bigint {
+  private now(): bigint {
     return BigInt(Math.floor(Date.now() / 1000)) + this.timeOffset;
   }
-  advanceTime(seconds: number | bigint) {
+  advanceTime(seconds: number) {
     this.timeOffset += BigInt(seconds);
   }
 
-  /** Génère une fausse adresse déterministe (0x…0001, 0x…0002, …). */
-  newAddress(): Address {
-    const n = this.nextAddr++;
-    return "0x" + n.toString(16).padStart(40, "0");
+  /** Adresse fake déterministe (usage interne + custody). */
+  private addr(): Address {
+    return "0x" + (this.nextAddr++).toString(16).padStart(40, "0");
+  }
+  async newAddress(): Promise<Address> {
+    return this.addr();
+  }
+  async gasBalance(_addr: Address): Promise<bigint> {
+    return 10n ** 30n; // "infini" : le mock ne modélise pas le gas
   }
 
   // --- ChannelFactory ----------------------------------------------------------
 
-  createChannel(owner: Address, _name: string, _symbol: string, supply: bigint, chatId: bigint): Channel {
+  async createChannel(owner: Address, _name: string, _symbol: string, supply: bigint, chatId: bigint): Promise<Channel> {
     const key = chatId.toString();
     if (this.byChat.has(key)) throw new ChainError("ChannelAlreadyExists");
 
     const state: ChannelState = {
       chatId,
       owner,
-      accessToken: this.newAddress(),
-      identityNFT: this.newAddress(),
-      governance: this.newAddress(),
-      seats: new Map([[owner, supply]]), // toute la supply à l'owner
+      accessToken: this.addr(),
+      identityNFT: this.addr(),
+      governance: this.addr(),
+      seats: new Map([[owner, supply]]),
       paused: false,
       cardOf: new Map(),
       nextCardId: 1n,
-      gov: {
-        proposals: [],
-        openProposal: 0n,
-        delegation: new Map(),
-        received: new Map(),
-        hasVoted: new Map(),
-        voteChoice: new Map(),
-      },
+      gov: { proposals: [], openProposal: 0n, delegation: new Map(), received: new Map(), hasVoted: new Map(), voteChoice: new Map() },
     };
     this.byChat.set(key, state);
     return this.view(state);
   }
 
-  byChatId(chatId: bigint): Channel {
+  async byChatId(chatId: bigint): Promise<Channel> {
     return this.view(this.must(chatId));
   }
-
-  hasChannel(chatId: bigint): boolean {
+  async hasChannel(chatId: bigint): Promise<boolean> {
     return this.byChat.has(chatId.toString());
   }
-
-  knownChannels(): { chatId: string; governance: Address }[] {
+  async knownChannels(): Promise<{ chatId: string; governance: Address }[]> {
     return [...this.byChat.values()].map((c) => ({ chatId: c.chatId.toString(), governance: c.governance }));
   }
 
   // --- AccessToken (sièges) ----------------------------------------------------
 
-  balanceOf(chatId: bigint, addr: Address): bigint {
+  async balanceOf(chatId: bigint, addr: Address): Promise<bigint> {
     return this.must(chatId).seats.get(addr) ?? 0n;
   }
 
-  /** transfer : bloqué si le token est en pause (scrutin en cours). */
-  transfer(chatId: bigint, from: Address, to: Address, amount: bigint) {
+  async transfer(chatId: bigint, from: Address, to: Address, amount: bigint): Promise<void> {
     const c = this.must(chatId);
-    if (c.paused) throw new ChainError("TokenPaused", "transferts gelés pendant un scrutin");
+    if (c.paused) throw new ChainError("EnforcedPause", "transferts gelés pendant un scrutin");
     const bal = c.seats.get(from) ?? 0n;
-    if (bal < amount) throw new ChainError("InsufficientBalance", "pas assez de sièges");
+    if (bal < amount) throw new ChainError("ERC20InsufficientBalance", "pas assez de sièges");
     c.seats.set(from, bal - amount);
     c.seats.set(to, (c.seats.get(to) ?? 0n) + amount);
   }
 
   // --- IdentityNFT (carte) -----------------------------------------------------
 
-  /** mint : réservé au verifier. Exige un siège et pas de carte existante. */
-  mintCard(chatId: bigint, to: Address): bigint {
+  async sponsorGas(_from: Address, _to: Address): Promise<void> {
+    /* no-op : le mock ne modélise pas le gas */
+  }
+
+  async mintCard(chatId: bigint, to: Address): Promise<bigint> {
     const c = this.must(chatId);
-    if ((c.seats.get(to) ?? 0n) < 1n) throw new ChainError("NoAccessToken", "il faut un siège pour recevoir une carte");
+    if ((c.seats.get(to) ?? 0n) < 1n) throw new ChainError("NoAccessTokenFoundOnTheHolder", "il faut un siège pour recevoir une carte");
     if (c.cardOf.has(to)) throw new ChainError("HolderAlreadyHasIdentityNFT", "déjà une carte");
     const id = c.nextCardId++;
     c.cardOf.set(to, id);
     return id;
   }
 
-  hasIdentityNFT(chatId: bigint, addr: Address): boolean {
-    return this.must(chatId).cardOf.has(addr);
-  }
-
   // --- Governance : lectures ---------------------------------------------------
 
-  eligible(chatId: bigint, addr: Address): boolean {
-    const c = this.must(chatId);
+  private eligible(c: ChannelState, addr: Address): boolean {
     return c.cardOf.has(addr) && (c.seats.get(addr) ?? 0n) >= 1n;
   }
-
-  weight(chatId: bigint, addr: Address): bigint {
-    const c = this.must(chatId);
-    if (!this.eligible(chatId, addr)) return 0n;
-    if ((c.gov.delegation.get(addr) ?? ZERO) !== ZERO) return 0n; // voix déléguée ailleurs
+  private weight(c: ChannelState, addr: Address): bigint {
+    if (!this.eligible(c, addr)) return 0n;
+    if ((c.gov.delegation.get(addr) ?? ZERO) !== ZERO) return 0n;
     return 1n + (c.gov.received.get(addr) ?? 0n);
   }
 
-  status(chatId: bigint, addr: Address): Status {
+  async status(chatId: bigint, addr: Address): Promise<Status> {
     const c = this.must(chatId);
     return {
       address: addr,
       hasCard: c.cardOf.has(addr),
       seats: c.seats.get(addr) ?? 0n,
-      eligible: this.eligible(chatId, addr),
-      weight: this.weight(chatId, addr),
+      eligible: this.eligible(c, addr),
+      weight: this.weight(c, addr),
       received: c.gov.received.get(addr) ?? 0n,
       delegatedTo: c.gov.delegation.get(addr) ?? ZERO,
     };
@@ -166,10 +153,10 @@ export class MockChain {
 
   // --- Governance : délégation -------------------------------------------------
 
-  delegate(chatId: bigint, from: Address, to: Address) {
+  async delegate(chatId: bigint, from: Address, to: Address): Promise<void> {
     const c = this.must(chatId);
     const g = c.gov;
-    if (!this.eligible(chatId, from) || !this.eligible(chatId, to)) throw new ChainError("NotEligible");
+    if (!this.eligible(c, from) || !this.eligible(c, to)) throw new ChainError("NotEligible");
     if ((g.delegation.get(from) ?? ZERO) !== ZERO) throw new ChainError("AlreadyDelegated");
     if ((g.received.get(from) ?? 0n) !== 0n) throw new ChainError("ReceivesDelegations");
     if ((g.delegation.get(to) ?? ZERO) !== ZERO) throw new ChainError("ChainForbidden");
@@ -178,7 +165,6 @@ export class MockChain {
     g.delegation.set(from, to);
     g.received.set(to, (g.received.get(to) ?? 0n) + 1n);
 
-    // CAS B : le délégué a déjà voté sur le scrutin en cours -> +1 sur son option.
     if (g.openProposal !== 0n && this.votedOnOpen(c, to)) {
       const openId = g.openProposal - 1n;
       const option = g.voteChoice.get(this.key(openId, c.cardOf.get(to)!))!;
@@ -188,7 +174,7 @@ export class MockChain {
 
   // --- Governance : scrutin ----------------------------------------------------
 
-  createProposal(chatId: bigint, caller: Address, text: string, options: string[], durationSeconds: number | bigint) {
+  async createProposal(chatId: bigint, caller: Address, text: string, options: string[], durationSeconds: number): Promise<NewProposal> {
     const c = this.must(chatId);
     const g = c.gov;
     const duration = BigInt(durationSeconds);
@@ -202,12 +188,11 @@ export class MockChain {
     const id = BigInt(g.proposals.length);
     g.proposals.push({ text, options: [...options], tally: options.map(() => 0n), openedAt, deadline, closed: false });
     g.openProposal = id + 1n;
-    c.paused = true; // gèle les sièges
-
+    c.paused = true;
     return { id, deadline, options: [...options] };
   }
 
-  vote(chatId: bigint, caller: Address, id: bigint, option: number) {
+  async vote(chatId: bigint, caller: Address, id: bigint, option: number): Promise<void> {
     const c = this.must(chatId);
     const g = c.gov;
     if (g.openProposal === 0n) throw new ChainError("VoteNotOpen");
@@ -215,7 +200,7 @@ export class MockChain {
     const p = g.proposals[Number(id)];
     if (option < 0 || option >= p.options.length) throw new ChainError("InvalidOption");
 
-    const w = this.weight(chatId, caller);
+    const w = this.weight(c, caller);
     if (w === 0n) throw new ChainError("VoteWeightZero");
 
     const cardId = c.cardOf.get(caller)!;
@@ -226,7 +211,7 @@ export class MockChain {
     p.tally[option] += w;
   }
 
-  close(chatId: bigint) {
+  async close(chatId: bigint, _caller: Address): Promise<void> {
     const c = this.must(chatId);
     const g = c.gov;
     if (g.openProposal === 0n) throw new ChainError("NoVoteInProgress");
@@ -234,16 +219,29 @@ export class MockChain {
     if (this.now() <= p.deadline) throw new ChainError("NotYetClosed");
     p.closed = true;
     g.openProposal = 0n;
-    c.paused = false; // dégèle
+    c.paused = false;
   }
 
-  // --- Governance : lectures de dépouillement ----------------------------------
+  async autoClose(chatId: bigint): Promise<boolean> {
+    const g = this.must(chatId).gov;
+    if (g.openProposal === 0n) return false;
+    if (this.now() <= g.proposals[Number(g.openProposal - 1n)].deadline) return false;
+    await this.close(chatId, ZERO);
+    return true;
+  }
 
-  getOptions(chatId: bigint, id: bigint): string[] {
+  async getOptions(chatId: bigint, id: bigint): Promise<string[]> {
     return [...this.proposal(chatId, id).options];
   }
 
-  result(chatId: bigint, id: bigint): Result {
+  async lastProposalId(chatId: bigint): Promise<bigint> {
+    const g = this.must(chatId).gov;
+    if (g.openProposal !== 0n) return g.openProposal - 1n;
+    if (g.proposals.length === 0) throw new ChainError("UnknownProposal", "aucune proposition");
+    return BigInt(g.proposals.length - 1);
+  }
+
+  async result(chatId: bigint, id: bigint): Promise<Result> {
     const p = this.proposal(chatId, id);
     let winner = 0;
     let winnerVotes = 0n;
@@ -253,7 +251,7 @@ export class MockChain {
         winner = i;
       }
     });
-    return { text: p.text, options: [...p.options], tally: [...p.tally], winner, winnerVotes, closed: p.closed };
+    return { text: p.text, options: [...p.options], tally: [...p.tally], winner, winnerVotes, closed: p.closed, deadline: p.deadline };
   }
 
   // --- helpers privés ----------------------------------------------------------
@@ -263,7 +261,7 @@ export class MockChain {
   }
   private must(chatId: bigint): ChannelState {
     const c = this.byChat.get(chatId.toString());
-    if (!c) throw new ChainError("ChannelUnknown", "aucun channel pour ce groupe (fais /create)");
+    if (!c) throw new ChainError("ChannelUnknown", "aucun channel pour ce groupe");
     return c;
   }
   private proposal(chatId: bigint, id: bigint): Proposal {
