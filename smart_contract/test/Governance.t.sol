@@ -1,69 +1,10 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import {Test} from "forge-std/Test.sol";
-import {ChannelFactory} from "../src/ChannelFactory.sol";
-import {AccessToken} from "../src/AccessToken.sol";
-import {IdentityNFT} from "../src/IdentityNFT.sol";
+import {ChannelFixture} from "./helpers/ChannelFixture.sol";
 import {Governance} from "../src/Governance.sol";
 
-contract GovernanceTest is Test {
-    ChannelFactory factory;
-    AccessToken token;
-    IdentityNFT card;
-    Governance gov;
-
-    address verifier = address(0xBEEF);
-    address owner = address(0xA0);
-    address alice = address(0xA1);
-    address bob = address(0xB0);
-
-    function setUp() public {
-        factory = new ChannelFactory(verifier);
-
-        vm.prank(owner);
-        factory.createChannel("Seat Test", "SEAT", 100, -1001234567890);
-
-        ChannelFactory.Channel memory ch = factory.byChatId(-1001234567890);
-        token = AccessToken(ch.accessToken);
-        card = IdentityNFT(ch.identityNFT);
-        gov = Governance(ch.governance);
-
-        vm.startPrank(owner);
-        token.transfer(alice, 1);
-        token.transfer(bob, 1);
-        vm.stopPrank();
-
-        vm.startPrank(verifier);
-        card.mint(alice);
-        card.mint(bob);
-        vm.stopPrank();
-    }
-
-    // Options binaires : index 0 = "Pour", index 1 = "Contre".
-    function _binary() internal pure returns (string[] memory o) {
-        o = new string[](2);
-        o[0] = "Pour";
-        o[1] = "Contre";
-    }
-
-    function test_factory_wires_governance() public view {
-        assertEq(token.governanceOfTheChannel(), address(gov));
-    }
-
-    function test_no_card_without_access_token() public {
-        vm.prank(verifier);
-        vm.expectRevert(IdentityNFT.NoAccessTokenFoundOnTheHolder.selector);
-        card.mint(address(0xDEAD));
-    }
-
-    function test_card_is_soulbound() public {
-        uint256 id = card.addressOfTheUserToIdOfTheNFT(alice);
-        vm.prank(alice);
-        vm.expectRevert(IdentityNFT.Soulbound.selector);
-        card.transferFrom(alice, bob, id);
-    }
-
+contract GovernanceTest is ChannelFixture {
     function test_holding_more_seats_is_still_one_vote() public {
         vm.prank(owner);
         token.transfer(alice, 50);
@@ -115,5 +56,141 @@ contract GovernanceTest is Test {
         vm.expectRevert(Governance.AlreadyVoted.selector);
         gov.vote(id, 0);
         vm.stopPrank();
+    }
+
+    // --- eligibility -------------------------------------------------
+
+    // Owner holds the bulk of the supply but was never issued an identity card.
+    function test_weight_is_zero_without_identity_card() public view {
+        assertEq(gov.weight(owner), 0);
+    }
+
+    // Eligibility requires a live seat, not just a past mint: losing the
+    // token after receiving the soulbound card removes voting weight.
+    function test_weight_is_zero_once_the_seat_is_transferred_away() public {
+        vm.prank(alice);
+        token.transfer(bob, 1);
+        assertEq(gov.weight(alice), 0);
+    }
+
+    // --- createProposal ------------------------------------------------
+
+    function test_createProposal_reverts_if_caller_is_not_the_channel_owner() public {
+        vm.prank(alice);
+        vm.expectRevert(Governance.NotOwner.selector);
+        gov.createProposal("test", _binary(), 1 days);
+    }
+
+    function test_createProposal_reverts_if_duration_exceeds_max() public {
+        // MAX_DURATION() is read first so it doesn't consume the single-use prank below.
+        uint64 tooLong = gov.MAX_DURATION() + 1;
+
+        vm.prank(owner);
+        vm.expectRevert(Governance.DurationTooLong.selector);
+        gov.createProposal("test", _binary(), tooLong);
+    }
+
+    function test_createProposal_reverts_with_fewer_than_two_options() public {
+        string[] memory single = new string[](1);
+        single[0] = "Only choice";
+
+        vm.prank(owner);
+        vm.expectRevert(Governance.TooFewOptions.selector);
+        gov.createProposal("test", single, 1 days);
+    }
+
+    function test_createProposal_records_text_options_and_zeroed_totals() public {
+        vm.prank(owner);
+        uint256 id = gov.createProposal("Adopt the treasury plan?", _binary(), 1 days);
+
+        assertEq(gov.proposalCount(), 1);
+        assertEq(gov.getOptions(id).length, 2);
+        assertEq(gov.getOptions(id)[0], "Pour");
+        assertEq(gov.getTotalOfVotesForOptions(id)[0], 0);
+        assertEq(gov.getTotalOfVotesForOptions(id)[1], 0);
+    }
+
+    // --- vote ------------------------------------------------------------
+
+    function test_vote_reverts_if_no_ballot_is_open() public {
+        vm.prank(alice);
+        vm.expectRevert(Governance.VoteNotOpen.selector);
+        gov.vote(0, 0);
+    }
+
+    function test_vote_reverts_for_a_proposal_that_is_not_the_open_one() public {
+        vm.prank(owner);
+        gov.createProposal("test", _binary(), 1 days); // opens proposal id 0
+
+        vm.prank(alice);
+        vm.expectRevert(Governance.WrongProposal.selector);
+        gov.vote(1, 0);
+    }
+
+    function test_vote_reverts_for_an_out_of_range_option() public {
+        vm.prank(owner);
+        uint256 id = gov.createProposal("test", _binary(), 1 days);
+
+        vm.prank(alice);
+        vm.expectRevert(Governance.InvalidOption.selector);
+        gov.vote(id, 2);
+    }
+
+    function test_vote_reverts_for_an_ineligible_voter() public {
+        vm.prank(owner);
+        uint256 id = gov.createProposal("test", _binary(), 1 days);
+
+        vm.prank(owner); // holds tokens but has no identity card
+        vm.expectRevert(Governance.VoteWeightZero.selector);
+        gov.vote(id, 0);
+    }
+
+    // --- close -----------------------------------------------------------
+
+    function test_close_reverts_if_no_ballot_is_open() public {
+        vm.expectRevert(Governance.NoVoteInProgress.selector);
+        gov.close();
+    }
+
+    function test_close_reverts_before_the_deadline() public {
+        vm.prank(owner);
+        gov.createProposal("test", _binary(), 1 days);
+
+        vm.expectRevert(Governance.NotYetClosed.selector);
+        gov.close();
+    }
+
+    // --- winningOption -----------------------------------------------------
+
+    function test_winningOption_returns_the_option_with_most_votes() public {
+        string[] memory options = new string[](3);
+        options[0] = "A";
+        options[1] = "B";
+        options[2] = "C";
+
+        vm.prank(owner);
+        uint256 id = gov.createProposal("test", options, 1 days);
+
+        vm.prank(alice);
+        gov.vote(id, 1); // bob abstains
+
+        (uint256 winner, uint256 votes) = gov.winningOption(id);
+        assertEq(winner, 1);
+        assertEq(votes, 1);
+    }
+
+    // Documented behaviour: on a tie, the lowest option index wins.
+    function test_winningOption_ties_favor_the_first_index() public {
+        vm.prank(owner);
+        uint256 id = gov.createProposal("test", _binary(), 1 days);
+
+        vm.prank(alice);
+        gov.vote(id, 0);
+        vm.prank(bob);
+        gov.vote(id, 1);
+
+        (uint256 winner, uint256 votes) = gov.winningOption(id);
+        assertEq(winner, 0);
+        assertEq(votes, 1);
     }
 }
