@@ -15,6 +15,7 @@ export const FACTORY_ABI = [
 ];
 
 export const TOKEN_ABI = [
+  "function name() view returns (string)",
   "function ownerOfTheChannel() view returns (address)",
   "function governanceOfTheChannel() view returns (address)",
   "function balanceOf(address) view returns (uint256)",

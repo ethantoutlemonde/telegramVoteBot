@@ -12,7 +12,7 @@ import { Store } from "./store.js";
 import { Address, Chain, Channel, NewProposal, Result, Status } from "./types.js";
 
 export class ChannelBackend {
-  private readonly store = new Store(process.env.STORE_PATH || "data.json");
+  private readonly store = new Store(process.env.STORE_PATH || "data/data.json");
   private readonly chain: Chain;
   private readonly addressByUser = new Map<string, Address>(); // cache userId -> adresse custody
 
@@ -91,6 +91,10 @@ export class ChannelBackend {
     return this.chain.getOptions(chatId, id);
   }
 
+  async openProposalId(chatId: bigint): Promise<bigint> {
+    return this.chain.openProposalId(chatId);
+  }
+
   async lastProposalId(chatId: bigint): Promise<bigint> {
     return this.chain.lastProposalId(chatId);
   }
@@ -130,6 +134,10 @@ export class ChannelBackend {
   /** Ce chat a-t-il déjà un channel de vote ? (mode factory vs mode vote) */
   async hasChannel(chatId: bigint): Promise<boolean> {
     return this.chain.hasChannel(chatId);
+  }
+
+  async channelFor(chatId: bigint): Promise<Channel> {
+    return this.chain.byChatId(chatId);
   }
 
   async knownChannels() {
