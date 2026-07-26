@@ -17,7 +17,6 @@ interface IIdentityNFT {
 
 // Governance / Vote Gestion
 contract Governance {
-
     IAccessToken public immutable accessToken;
     IIdentityNFT public immutable identityNFT;
 
@@ -35,7 +34,6 @@ contract Governance {
     Proposal[] public proposals; // Proposal history
 
     uint256 public openProposal; // 0 = aucun scrutin en cours, sinon id + 1 du scrutin ouvert
-
 
     //Delegation
     mapping(address => address) public delegation; // délégant => délégué
@@ -87,14 +85,15 @@ contract Governance {
         return 1 + received[account]; // poids = 1 (pour soi) + nombre de délégations reçues
     }
 
-
     // Delegation
     function delegate(address delegateTo) external {
         if (!eligible(msg.sender) || !eligible(delegateTo)) revert NotEligible();
         if (delegation[msg.sender] != address(0)) revert AlreadyDelegated();
         if (received[msg.sender] != 0) revert ReceivesDelegations();
         if (delegation[delegateTo] != address(0)) revert ChainForbidden();
-        if (openProposal != 0 && hasVoted[openProposal - 1][identityNFT.addressOfTheUserToIdOfTheNFT(msg.sender)]) revert AlreadyVotedThisBallot();
+        if (openProposal != 0 && hasVoted[openProposal - 1][identityNFT.addressOfTheUserToIdOfTheNFT(msg.sender)]) {
+            revert AlreadyVotedThisBallot();
+        }
 
         delegation[msg.sender] = delegateTo; // enregistre la délégation
         received[delegateTo] += 1;
@@ -115,7 +114,10 @@ contract Governance {
     }
 
     // Create a vote
-    function createProposal(string calldata text, string[] calldata options, uint64 duration) external returns (uint256 id){
+    function createProposal(string calldata text, string[] calldata options, uint64 duration)
+        external
+        returns (uint256 id)
+    {
         if (msg.sender != accessToken.ownerOfTheChannel()) revert NotOwner();
         if (openProposal != 0) revert VoteInProgress(); // un seul vote à la fois
         if (duration > MAX_DURATION) revert DurationTooLong();

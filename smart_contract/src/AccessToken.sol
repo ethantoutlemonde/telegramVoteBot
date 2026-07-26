@@ -6,7 +6,6 @@ import {ERC20Pausable} from "@openzeppelin/contracts/token/ERC20/extensions/ERC2
 
 // AccessToken
 contract AccessToken is ERC20, ERC20Pausable {
-
     address public immutable ownerOfTheChannel;
     address private immutable _factoryOfTheChannel;
     address public governanceOfTheChannel;
@@ -52,8 +51,7 @@ contract AccessToken is ERC20, ERC20Pausable {
     }
 
     // Override de _update() pour bloquer les transferts si le contrat est en pause.
-    function _update(address from, address to, uint256 value) internal override(ERC20, ERC20Pausable)
-    {
+    function _update(address from, address to, uint256 value) internal override(ERC20, ERC20Pausable) {
         super._update(from, to, value); // appelle ERC20Pausable._update() qui bloque si le contrat est en pause plutot que ERC20._update() qui ne bloque pas.
     }
 }

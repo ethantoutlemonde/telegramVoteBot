@@ -7,9 +7,8 @@ import {IERC5192} from "./IERC5192.sol";
 
 // IdentityNFT
 contract IdentityNFT is ERC721, IERC5192 {
-
     IERC20 public immutable accessToken; // Access token associé
-    address public immutable backendAddress; // Seul autorisé à minter les NFTs 
+    address public immutable backendAddress; // Seul autorisé à minter les NFTs
     uint256 private _nextIdentityNFTIdToMint = 1; // Start à 1 pour que 0 = no NFT
 
     mapping(address => uint256) public addressOfTheUserToIdOfTheNFT; // Renvoie l'id de la carte d'un candidat or 0 s'il n'en a pas.
@@ -20,9 +19,7 @@ contract IdentityNFT is ERC721, IERC5192 {
     error NotAuthorized();
     error Soulbound();
 
-    constructor(address addressOfAccessToken, address addressOfBackend)
-        ERC721("ProofOfIdentity", "POI")
-    {
+    constructor(address addressOfAccessToken, address addressOfBackend) ERC721("ProofOfIdentity", "POI") {
         accessToken = IERC20(addressOfAccessToken);
         backendAddress = addressOfBackend;
     }
