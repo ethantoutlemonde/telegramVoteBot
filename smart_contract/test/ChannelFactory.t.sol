@@ -95,4 +95,38 @@ contract ChannelFactoryTest is Test {
         assertEq(ch.chatId, 0);
         assertEq(ch.owner, owner);
     }
+
+    // --- KNOWN, UNRESOLVED FINDING: chatId front-running / squatting ------
+    //
+    // `createChannel` has NO access control tying `chatId` to any real-world
+    // Telegram authority (it can't: the contract has no way to verify who
+    // administers a Telegram group). Concretely, this means:
+    //   - anyone can call createChannel() directly with ANY chatId, including
+    //     one belonging to a Telegram group they don't own or administer;
+    //   - because a chatId can only ever be claimed ONCE (ChannelAlreadyExists),
+    //     an attacker who front-runs the legitimate owner's first /create
+    //     permanently locks them out of ever registering their real group.
+    // This test documents the current (unmitigated) behaviour so it doesn't
+    // silently change, and so it surfaces in any security review. Fixing it
+    // requires a product-level decision (e.g. restricting createChannel to a
+    // trusted relayer/backend address), which changes the "owner signs their
+    // own createChannel" custodial flow -- left to the maintainers to decide.
+    function test_KNOWN_ISSUE_any_address_can_squat_a_chatId_before_its_real_owner() public {
+        address attacker = address(0xE71);
+        int64 victimChatId = -1004489963563; // looks like a real Telegram supergroup id
+
+        // The attacker has no relationship whatsoever to this chatId, yet the
+        // contract happily lets them claim it first.
+        vm.prank(attacker);
+        factory.createChannel("Not Your Channel", "NYC", 1, victimChatId);
+
+        ChannelFactory.Channel memory squatted = factory.byChatId(victimChatId);
+        assertEq(squatted.owner, attacker);
+
+        // The real owner's later, legitimate attempt is now permanently
+        // blocked for this chatId -- there is no recovery path on-chain.
+        vm.prank(owner);
+        vm.expectRevert(ChannelFactory.ChannelAlreadyExists.selector);
+        factory.createChannel("Seat", "SEAT", 100, victimChatId);
+    }
 }
