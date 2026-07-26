@@ -236,6 +236,10 @@ export class MockChain implements Chain {
     return [...this.proposal(chatId, id).options];
   }
 
+  async openProposalId(chatId: bigint): Promise<bigint> {
+    return this.must(chatId).gov.openProposal;
+  }
+
   async lastProposalId(chatId: bigint): Promise<bigint> {
     const g = this.must(chatId).gov;
     if (g.openProposal !== 0n) return g.openProposal - 1n;

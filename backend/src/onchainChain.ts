@@ -14,7 +14,7 @@ import { Store } from "./store.js";
 import { Address, Chain, Channel, ChainError, NewProposal, Result, Status } from "./types.js";
 
 export class OnchainChain implements Chain {
-  private readonly provider: ethers.JsonRpcProvider;
+  private readonly provider: ethers.AbstractProvider;
   private readonly verifier: ethers.NonceManager;
   private readonly factory: ethers.Contract;
   private readonly wallets = new Map<string, ethers.Signer>(); // addr(lower) -> signer custody
@@ -28,8 +28,8 @@ export class OnchainChain implements Chain {
   // interface combinée (toutes les erreurs des contrats) pour décoder les reverts
   private readonly errorIface = new ethers.Interface([...FACTORY_ABI, ...TOKEN_ABI, ...CARD_ABI, ...GOV_ABI]);
 
-  constructor(rpcUrl: string, factoryAddress: string, verifierKey: string, mintFeeEth = "0.001", sponsorAmountEth = "0", store?: Store) {
-    this.provider = new ethers.JsonRpcProvider(rpcUrl, undefined, { cacheTimeout: -1 });
+  constructor(provider: ethers.AbstractProvider, factoryAddress: string, verifierKey: string, mintFeeEth = "0.001", sponsorAmountEth = "0", store?: Store) {
+    this.provider = provider;
     this.verifier = new ethers.NonceManager(new ethers.Wallet(verifierKey, this.provider));
     this.factory = new ethers.Contract(factoryAddress, FACTORY_ABI, this.provider);
     this.mintFee = ethers.parseEther(mintFeeEth);
@@ -149,10 +149,16 @@ export class OnchainChain implements Chain {
 
     // 1) l'user rembourse le verifier (MINT_FEE), signé par SON wallet
     const vAddr = await this.verifierAddr();
-    await this.send(() => this.signerFor(to).sendTransaction({ to: vAddr, value: this.mintFee }), to, "obtenir ta carte");
+    const payTx = await this.send(
+      () => this.signerFor(to).sendTransaction({ to: vAddr, value: this.mintFee }),
+      to,
+      "obtenir ta carte",
+      false
+    );
     // 2) le verifier minte (il paie le gas, mais il vient d'être remboursé)
     const card = (await this.card(chatId, this.verifier)) as ethers.Contract;
-    await this.send(() => card.mint(to));
+    const mintTx = await this.send(() => card.mint(to), undefined, undefined, false);
+    await Promise.all([payTx.wait(), mintTx.wait()]);
     return (await this.card(chatId, this.provider)).addressOfTheUserToIdOfTheNFT(to);
   }
 
@@ -265,11 +271,12 @@ export class OnchainChain implements Chain {
 
   // --- envoi de tx + mapping des erreurs --------------------------------------
 
-  /** Exécute une tx et attend sa confirmation. Mappe les erreurs en ChainError. */
-  private async send(fn: () => Promise<any>, payer?: Address, action?: string): Promise<void> {
+  /** Exécute une tx, et attend sa confirmation par défaut. Mappe les erreurs en ChainError. */
+  private async send(fn: () => Promise<any>, payer?: Address, action?: string, wait = true): Promise<any> {
     try {
       const tx = await fn();
-      if (tx?.wait) await tx.wait();
+      if (wait && tx?.wait) await tx.wait();
+      return tx;
     } catch (e: any) {
       if (e?.code === "INSUFFICIENT_FUNDS") {
         const bal = payer ? ethers.formatEther(await this.gasBalance(payer)) : "?";

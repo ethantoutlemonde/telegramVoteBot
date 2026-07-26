@@ -179,9 +179,74 @@ function bar(part: bigint, total: bigint, width = 10): string {
 }
 /** Extra HTML + éventuel clavier inline. */
 const html = (kb?: ReturnType<typeof voteKeyboard>) => ({ parse_mode: "HTML" as const, ...(kb ?? {}) });
+const humanityBadge = (hasHumanity: boolean) => (hasHumanity ? "🪪 Humanity : ✅" : "🪪 Humanity : ❌");
 
 function voteKeyboard(id: bigint, options: string[]) {
-  return Markup.inlineKeyboard(options.map((label, i) => [Markup.button.callback(`${numEmoji(i)} ${label}`, `vote:${id}:${i}`)]));
+  const buttons = options.map((label, i) => Markup.button.callback(`${numEmoji(i)} ${label}`, `vote:${id}:${i}`));
+  const rows = [];
+  for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2)); // 2 boutons par ligne
+  return Markup.inlineKeyboard(rows);
+}
+
+type HumanityChallenge = {
+  challengeId: number;
+  chatId: bigint;
+  messageId: number;
+  correctIndex: number;
+  expiresAt: number;
+  text: string;
+  options: string[];
+};
+
+const humanityPending = new Map<string, HumanityChallenge>();
+let humanityChallengeSeq = 0;
+
+function shuffle<T>(items: T[]): T[] {
+  const out = [...items];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
+
+function buildHumanityChallenge(): Omit<HumanityChallenge, "challengeId" | "chatId" | "expiresAt" | "messageId"> {
+  const variants = [
+    () => {
+      const correct = "🍎";
+      const options = shuffle(["🍎", "🚗", "🐶", "⚽"]);
+      return {
+        text: `🤖 <b>Vérification anti-robot</b>\nClique sur la <b>pomme</b>`,
+        options,
+        correctIndex: options.indexOf(correct),
+      };
+    },
+    () => {
+      const correct = "🐱";
+      const options = shuffle(["🐱", "🚲", "🍕", "⭐"]);
+      return {
+        text: `🤖 <b>Vérification anti-robot</b>\nClique sur le <b>chat</b>`,
+        options,
+        correctIndex: options.indexOf(correct),
+      };
+    },
+    () => {
+      const correct = "🚀";
+      const options = shuffle(["🚀", "🌵", "🎧", "🍩"]);
+      return {
+        text: `🤖 <b>Vérification anti-robot</b>\nClique sur la <b>fusée</b>`,
+        options,
+        correctIndex: options.indexOf(correct),
+      };
+    },
+  ];
+  return variants[Math.floor(Math.random() * variants.length)]();
+}
+
+function humanityKeyboard(challengeId: number, options: string[]) {
+  return Markup.inlineKeyboard([
+    options.map((label, i) => Markup.button.callback(label, `humanity:${challengeId}:${i}`)),
+  ]);
 }
 
 /** Formate une durée en secondes -> "2j 3h", "5m 30s"… */
@@ -472,7 +537,7 @@ const flows: Record<string, Flow> = {
     steps: [
       { key: "duration", prompt: "⏱️ <b>Durée</b> du vote ? <i>(ex : 1m, 1h, 3d)</i>" },
       { key: "question", prompt: "❓ Quelle est la <b>question</b> ?" },
-      { key: "options", prompt: "📝 <b>Options</b> séparées par <code>;</code>\n<i>laisse vide pour Pour / Contre</i>" },
+      { key: "options", prompt: "📝 <b>Options</b> séparées par <code>;</code>\n<i>tape <code>-</code> pour Pour / Contre</i>" },
     ],
     run: async (ctx, d) => {
       const duration = parseDuration(d.duration);
@@ -563,8 +628,80 @@ bot.command("cancel", async (ctx) => {
 
 // /init
 bot.command("init", async (ctx) => {
-  await backend.init(userId(ctx), chatId(ctx));
-  await ctx.reply("🪪 <b>Carte de votant obtenue !</b> Tu peux voter. 🗳️", html());
+  const current = await backend.status(userId(ctx), chatId(ctx));
+  if (current.hasCard) {
+    await ctx.reply("🪪 <b>Humanity déjà vérifiée !</b> Tu peux voter. 🗳️", html());
+    return;
+  }
+
+  const challengeId = ++humanityChallengeSeq;
+  const challenge = buildHumanityChallenge();
+  const expiresAt = Date.now() + 30_000;
+  const sent = await ctx.reply(
+    `${challenge.text}\n\n<i>Tu as 30 secondes et une seule tentative.</i>`,
+    html(humanityKeyboard(challengeId, challenge.options))
+  );
+  humanityPending.set(ckey(ctx), {
+    challengeId,
+    chatId: chatId(ctx),
+    messageId: sent.message_id,
+    correctIndex: challenge.correctIndex,
+    expiresAt,
+    text: challenge.text,
+    options: challenge.options,
+  });
+
+  setTimeout(async () => {
+    const pendingChallenge = humanityPending.get(ckey(ctx));
+    if (!pendingChallenge || pendingChallenge.challengeId !== challengeId) return;
+    humanityPending.delete(ckey(ctx));
+    try {
+      await bot.telegram.editMessageText(
+        Number(pendingChallenge.chatId),
+        pendingChallenge.messageId,
+        undefined,
+        `⏰ <b>Défi expiré.</b> Refais /init pour réessayer.`,
+        html()
+      );
+    } catch {
+      await ctx.reply("⏰ <b>Défi expiré.</b> Refais /init pour réessayer.", html());
+    }
+  }, 30_000);
+});
+
+bot.action(/^humanity:(\d+):(\d+)$/, async (ctx) => {
+  const challengeId = Number(ctx.match[1]);
+  const selectedIndex = Number(ctx.match[2]);
+  const pendingChallenge = humanityPending.get(ckey(ctx));
+  await ctx.answerCbQuery().catch(() => {});
+
+  if (!pendingChallenge || pendingChallenge.challengeId !== challengeId) {
+    await ctx.reply("⏰ <b>Défi expiré.</b> Refais /init.", html()).catch(() => {});
+    return;
+  }
+
+  humanityPending.delete(ckey(ctx));
+
+  if (selectedIndex !== pendingChallenge.correctIndex) {
+    try {
+      await ctx.editMessageText("❌ <b>Raté.</b> Refais /init.", html());
+    } catch {
+      await ctx.reply("❌ <b>Raté.</b> Refais /init.", html());
+    }
+    return;
+  }
+
+  try {
+    await backend.init(userId(ctx), chatId(ctx));
+    await ctx.editMessageText("🪪 <b>Humanity vérifiée !</b> Tu peux voter. 🗳️", html());
+  } catch (e) {
+    const message = `⚠️ ${explain(e)}`;
+    try {
+      await ctx.editMessageText(message, html());
+    } catch {
+      await ctx.reply(message, html());
+    }
+  }
 });
 
 // /status
@@ -572,7 +709,7 @@ bot.command("status", async (ctx) => {
   const s = await backend.status(userId(ctx), chatId(ctx));
   const accessTokenDisplay = s.seats === 0n ? "0 ❌" : `${s.seats} ✅`;
   await ctx.reply(
-    `🙋🏻‍♂️ <b>Ton profil</b>\n\n🏠 Adresse: \n<code>${s.address}</code>\n\n🪪 Proof of humanity : ${s.hasCard ? "oui ✅" : "non ❌"}\n🪙 Access tokens: <b>${accessTokenDisplay}</b>\n` +
+    `🙋🏻‍♂️ <b>Ton profil</b>\n\n🏠 Adresse: \n<code>${s.address}</code>\n\n${humanityBadge(s.hasCard)}\n🪙 Access tokens: <b>${accessTokenDisplay}</b>\n` +
       `🗳️ Éligible : ${s.eligible ? "oui ✅" : "non ❌"}\n⚖️ Poids de vote : <b>${s.weight}</b>\n🤝 Délégations reçues : ${s.received}`,
     html()
   );

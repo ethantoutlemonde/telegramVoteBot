@@ -7,7 +7,6 @@ import {Governance} from "./Governance.sol";
 
 // Channel Factory
 contract ChannelFactory {
-
     struct Channel {
         address accessToken; // le token d'accès
         address identityNFT; // le NFT soulbound
@@ -41,12 +40,10 @@ contract ChannelFactory {
         backendAddress = backendAddress_;
     }
 
-    function createChannel(
-        string calldata name,
-        string calldata symbol,
-        uint256 supply,
-        int64 chatId
-    ) external returns (uint256 id) {
+    function createChannel(string calldata name, string calldata symbol, uint256 supply, int64 chatId)
+        external
+        returns (uint256 id)
+    {
         if (_byChatId[chatId] != 0) revert ChannelAlreadyExists(); // pas de doublon
 
         // Create the access token
