@@ -83,12 +83,18 @@ export class OnchainChain implements Chain {
       return false;
     }
   }
-  async knownChannels(): Promise<{ chatId: string; governance: Address }[]> {
+  async knownChannels(): Promise<{ chatId: string; governance: Address; name: string }[]> {
     const count: bigint = await this.factory.channelCount();
-    const out: { chatId: string; governance: Address }[] = [];
+    const out: { chatId: string; governance: Address; name: string }[] = [];
     for (let i = 0n; i < count; i++) {
       const c = await this.factory.channels(i);
-      out.push({ chatId: c.chatId.toString(), governance: c.governance });
+      let name = "";
+      try {
+        name = await new ethers.Contract(c.accessToken, TOKEN_ABI, this.provider).name();
+      } catch {
+        /* nom illisible -> vide */
+      }
+      out.push({ chatId: c.chatId.toString(), governance: c.governance, name });
     }
     return out;
   }
@@ -187,6 +193,10 @@ export class OnchainChain implements Chain {
 
   async getOptions(chatId: bigint, id: bigint): Promise<string[]> {
     return [...(await (await this.gov(chatId, this.provider)).getOptions(id))];
+  }
+
+  async openProposalId(chatId: bigint): Promise<bigint> {
+    return await (await this.gov(chatId, this.provider)).openProposal();
   }
 
   async lastProposalId(chatId: bigint): Promise<bigint> {

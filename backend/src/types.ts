@@ -73,7 +73,7 @@ export interface Chain {
   createChannel(owner: Address, name: string, symbol: string, supply: bigint, chatId: bigint): Promise<Channel>;
   byChatId(chatId: bigint): Promise<Channel>;
   hasChannel(chatId: bigint): Promise<boolean>;
-  knownChannels(): Promise<{ chatId: string; governance: Address }[]>;
+  knownChannels(): Promise<{ chatId: string; governance: Address; name: string }[]>;
 
   balanceOf(chatId: bigint, addr: Address): Promise<bigint>; // sièges
   transfer(chatId: bigint, from: Address, to: Address, amount: bigint): Promise<void>;
@@ -86,6 +86,7 @@ export interface Chain {
 
   createProposal(chatId: bigint, caller: Address, text: string, options: string[], durationSeconds: number): Promise<NewProposal>;
   getOptions(chatId: bigint, id: bigint): Promise<string[]>;
+  openProposalId(chatId: bigint): Promise<bigint>;
   /** Id du scrutin en cours, sinon la dernière proposition créée. Throw si aucune. */
   lastProposalId(chatId: bigint): Promise<bigint>;
   vote(chatId: bigint, caller: Address, id: bigint, option: number): Promise<void>;

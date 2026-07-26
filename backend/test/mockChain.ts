@@ -30,6 +30,7 @@ type Gov = {
 
 type ChannelState = {
   chatId: bigint;
+  name: string;
   owner: Address;
   accessToken: Address;
   identityNFT: Address;
@@ -67,12 +68,13 @@ export class MockChain implements Chain {
 
   // --- ChannelFactory ----------------------------------------------------------
 
-  async createChannel(owner: Address, _name: string, _symbol: string, supply: bigint, chatId: bigint): Promise<Channel> {
+  async createChannel(owner: Address, name: string, _symbol: string, supply: bigint, chatId: bigint): Promise<Channel> {
     const key = chatId.toString();
     if (this.byChat.has(key)) throw new ChainError("ChannelAlreadyExists");
 
     const state: ChannelState = {
       chatId,
+      name,
       owner,
       accessToken: this.addr(),
       identityNFT: this.addr(),
@@ -93,8 +95,8 @@ export class MockChain implements Chain {
   async hasChannel(chatId: bigint): Promise<boolean> {
     return this.byChat.has(chatId.toString());
   }
-  async knownChannels(): Promise<{ chatId: string; governance: Address }[]> {
-    return [...this.byChat.values()].map((c) => ({ chatId: c.chatId.toString(), governance: c.governance }));
+  async knownChannels(): Promise<{ chatId: string; governance: Address; name: string }[]> {
+    return [...this.byChat.values()].map((c) => ({ chatId: c.chatId.toString(), governance: c.governance, name: c.name }));
   }
 
   // --- AccessToken (sièges) ----------------------------------------------------

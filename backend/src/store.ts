@@ -8,7 +8,8 @@
  * STORE_SECRET via scrypt). Sans STORE_SECRET -> stockage en clair (déconseillé).
  * ⚠️ STORE_SECRET doit rester STABLE : le changer rend les clés indéchiffrables.
  */
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { dirname } from "node:path";
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from "node:crypto";
 
 type Data = {
@@ -43,6 +44,7 @@ export class Store {
   }
 
   private flush() {
+    mkdirSync(dirname(this.path), { recursive: true }); // crée data/ si besoin
     writeFileSync(this.path, JSON.stringify(this.data, null, 2));
   }
 
