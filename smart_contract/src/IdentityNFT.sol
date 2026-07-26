@@ -31,8 +31,8 @@ contract IdentityNFT is ERC721, IERC5192 {
         if (addressOfTheUserToIdOfTheNFT[to] != 0) revert HolderAlreadyHasIdentityNFT();
 
         uint256 id = _nextIdentityNFTIdToMint++; // attribue l'id courant => incremente
+        addressOfTheUserToIdOfTheNFT[to] = id; // enregistre l'id du NFT pour le holder
         _safeMint(to, id); // _safeMint = check if the receiver is a contract and if it can handle ERC721 tokens sinon revert
-        addressOfTheUserToIdOfTheNFT[to] = id;
         emit Locked(id); // signale que le NFT est verrouillée (ERC-5192)
         return id;
     }

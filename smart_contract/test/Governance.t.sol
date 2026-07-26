@@ -193,4 +193,55 @@ contract GovernanceTest is ChannelFixture {
         assertEq(winner, 0);
         assertEq(votes, 1);
     }
+
+    // --- MAX_OPTIONS (anti-DoS) ------------------------------------------
+    //
+    // Without an upper bound, the owner could create a proposal with a huge
+    // options array. `close()` is permissionless and copies the whole tally
+    // array into an event -> an unbounded array would make closing the vote
+    // prohibitively expensive for whoever calls close(), effectively a denial
+    // of service on a function that must stay callable by anyone.
+
+    function _optionsOfLength(uint256 n) internal pure returns (string[] memory o) {
+        o = new string[](n);
+        for (uint256 i = 0; i < n; i++) {
+            o[i] = "x";
+        }
+    }
+
+    function test_createProposal_reverts_when_options_exceed_MAX_OPTIONS() public {
+        string[] memory tooMany = _optionsOfLength(gov.MAX_OPTIONS() + 1);
+
+        vm.prank(owner);
+        vm.expectRevert(Governance.TooManyOptions.selector);
+        gov.createProposal("test", tooMany, 1 days);
+    }
+
+    function test_createProposal_accepts_exactly_MAX_OPTIONS() public {
+        string[] memory maxed = _optionsOfLength(gov.MAX_OPTIONS());
+
+        vm.prank(owner);
+        uint256 id = gov.createProposal("test", maxed, 1 days);
+
+        assertEq(gov.getOptions(id).length, gov.MAX_OPTIONS());
+    }
+
+    // Even at the maximum allowed size, close() must remain affordable for a
+    // permissionless caller (regression guard: catches if MAX_OPTIONS were
+    // raised without checking the resulting gas cost of close()).
+    function test_close_stays_affordable_at_MAX_OPTIONS() public {
+        string[] memory maxed = _optionsOfLength(gov.MAX_OPTIONS());
+
+        vm.prank(owner);
+        gov.createProposal("test", maxed, 1 days);
+
+        vm.warp(block.timestamp + 1 days + 1);
+
+        uint256 gasBefore = gasleft();
+        vm.prank(alice); // permissionless: any random member can close it
+        gov.close();
+        uint256 gasUsed = gasBefore - gasleft();
+
+        assertLt(gasUsed, 2_000_000, "close() got too expensive at MAX_OPTIONS");
+    }
 }

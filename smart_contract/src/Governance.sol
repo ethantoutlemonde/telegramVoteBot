@@ -22,6 +22,11 @@ contract Governance {
 
     uint64 public constant MAX_DURATION = 7 days;
     uint256 public constant MIN_OPTIONS = 2;
+    // Borne le nombre d'options : sans elle, l'owner pourrait créer une
+    // proposition avec des milliers d'options, rendant `close()` (qui recopie
+    // tout le tableau dans un event) trop coûteuse pour quiconque veut clôturer
+    // (close() est permissionless -> ce serait un déni de service).
+    uint256 public constant MAX_OPTIONS = 50;
 
     struct Proposal {
         string text;
@@ -63,6 +68,7 @@ contract Governance {
     error AlreadyVoted(); // cette carte a déjà voté sur cette proposition
     error AlreadyVotedThisBallot(); // tu as déjà voté sur le scrutin en cours, délégation interdite
     error TooFewOptions(); // moins de MIN_OPTIONS options fournies
+    error TooManyOptions(); // plus de MAX_OPTIONS options fournies (anti-DoS sur close())
     error InvalidOption(); // l'index d'option choisi n'existe pas
     error VoteWeightZero(); // le poids du vote est zéro
     error WrongProposal(); // le scrutin ouvert n'est pas celui sur lequel on tente de voter
@@ -122,6 +128,7 @@ contract Governance {
         if (openProposal != 0) revert VoteInProgress(); // un seul vote à la fois
         if (duration > MAX_DURATION) revert DurationTooLong();
         if (options.length < MIN_OPTIONS) revert TooFewOptions();
+        if (options.length > MAX_OPTIONS) revert TooManyOptions();
 
         uint64 endVote = uint64(block.timestamp) + duration;
 
